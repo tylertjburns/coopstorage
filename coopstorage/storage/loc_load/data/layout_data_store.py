@@ -38,3 +38,4 @@ class LayoutDataStore(Protocol):
 
 
 LocationDataStoreFactory = Callable[[str], DataStoreProtocol]
+ContainerDataStoreFactory = Callable[[str], DataStoreProtocol]

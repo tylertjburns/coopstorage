@@ -3,7 +3,7 @@ from typing import Dict, List, Optional
 
 from coopstorage.location_map_tree import LocationMapTree
 from coopstorage.storage.loc_load.data.layout_data_store import (
-    LayoutDataStore, LayoutRecord, LocationDataStoreFactory,
+    ContainerDataStoreFactory, LayoutDataStore, LayoutRecord, LocationDataStoreFactory,
 )
 from coopstorage.storage.loc_load.data.storageDataStore import StorageDataStore
 from coopstorage.storage.loc_load.storage import Storage
@@ -15,8 +15,9 @@ class LayoutManager:
     """
     Registry of Storage instances, one per layout_id.
 
-    Backend-agnostic by injection: pass a LayoutDataStore and a factory that
-    builds a per-layout location DataStoreProtocol. LayoutManager itself never
+    Backend-agnostic by injection: pass a LayoutDataStore and factories that
+    build per-layout location and container DataStoreProtocols (containers stay
+    in memory when no container factory is given). LayoutManager itself never
     imports a concrete backend. Use postgres_layout_manager() or
     sqlite_layout_manager() for the standard SQL-backed factories.
     """
@@ -25,9 +26,11 @@ class LayoutManager:
         self,
         layout_data_store: LayoutDataStore,
         location_data_store_factory: LocationDataStoreFactory,
+        container_data_store_factory: Optional[ContainerDataStoreFactory] = None,
     ):
         self._layout_data_store = layout_data_store
         self._location_data_store_factory = location_data_store_factory
+        self._container_data_store_factory = container_data_store_factory
         self._instances: Dict[str, Storage] = {}
 
     # ── Storage registry ──────────────────────────────────────────────────────
@@ -40,7 +43,8 @@ class LayoutManager:
 
     def _create_storage(self, layout_id: str) -> Storage:
         loc_store = self._location_data_store_factory(layout_id)
-        data_store = StorageDataStore(location_data_store=loc_store)
+        ctr_store = self._container_data_store_factory(layout_id) if self._container_data_store_factory else None
+        data_store = StorageDataStore(location_data_store=loc_store, containers_data_store=ctr_store)
         tree = LocationMapTree()
 
         locs_data = data_store.LocationsData
@@ -89,6 +93,7 @@ class LayoutManager:
 def postgres_layout_manager() -> LayoutManager:
     """Return a LayoutManager backed by Postgres (DATABASE_URL must be set)."""
     from coopstorage.storage.loc_load.data.postgres.db import get_session, init_db
+    from coopstorage.storage.loc_load.data.sql.sql_container_data_store import SqlContainerDataStore
     from coopstorage.storage.loc_load.data.sql.sql_layout_data_store import SqlLayoutDataStore
     from coopstorage.storage.loc_load.data.sql.sql_location_data_store import SqlLocationDataStore
 
@@ -96,12 +101,14 @@ def postgres_layout_manager() -> LayoutManager:
     return LayoutManager(
         layout_data_store=SqlLayoutDataStore(get_session),
         location_data_store_factory=lambda layout_id: SqlLocationDataStore(layout_id, get_session),
+        container_data_store_factory=lambda layout_id: SqlContainerDataStore(layout_id, get_session),
     )
 
 
 def sqlite_layout_manager(url: str = None) -> LayoutManager:
     """Return a LayoutManager backed by SQLite. Defaults to coopstorage_dev.db."""
     from coopstorage.storage.loc_load.data.sqlite import db as sqlite_db
+    from coopstorage.storage.loc_load.data.sql.sql_container_data_store import SqlContainerDataStore
     from coopstorage.storage.loc_load.data.sql.sql_layout_data_store import SqlLayoutDataStore
     from coopstorage.storage.loc_load.data.sql.sql_location_data_store import SqlLocationDataStore
 
@@ -111,4 +118,5 @@ def sqlite_layout_manager(url: str = None) -> LayoutManager:
     return LayoutManager(
         layout_data_store=SqlLayoutDataStore(sqlite_db.get_session),
         location_data_store_factory=lambda layout_id: SqlLocationDataStore(layout_id, sqlite_db.get_session),
+        container_data_store_factory=lambda layout_id: SqlContainerDataStore(layout_id, sqlite_db.get_session),
     )

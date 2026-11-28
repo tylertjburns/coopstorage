@@ -1,11 +1,11 @@
 # Spec 001 — Live and simulated layouts
 
-> **Status:** PENDING — phase 1 (migrations) done
+> **Status:** PENDING — phases 1 (migrations) and 2a (container persistence) done
 > **Criticality:** P1 for the hosted service. Today a redeploy wipes every container, and the simulator writes into the same storage that real callers would use.
 > **Effort:** L (phases 1–6, each its own PR)
 > **Prerequisites:** none. Rollout Phase 4 (tenant scoping) builds on this spec's layout-scoped routes and migration tooling.
 
-**Goal:** Every layout runs **live** or as a **simulation**, never both. Live layouts keep their containers and pending transfer requests in Postgres across restarts. A simulation is an in-memory copy of a live layout, so generating containers and running the simulator can never change real data.
+**Goal:** Every layout runs **live** or as a **simulation**, never both. Live layouts keep their containers in Postgres across restarts. A simulation is an in-memory copy of a live layout, so generating containers and running the simulator can never change real data.
 
 ---
 
@@ -18,13 +18,14 @@
 | Visualizer, simulator, generator | Every v1 router (`routers/v1/`) is bound to one global `Storage` that belongs to no layout |
 | Events | `Storage` publishes to global PyPubSub topics with no layout ID in the payload. `StorageEventBus` and `HeatmapTracker` subscribe to all of them, so once there is one `Storage` per layout, events from different layouts arrive mixed together |
 | Schema | `containers` has a primary key of `id` alone, so two layouts can't reuse a container ID, and `transfers.container_id` has a foreign key to that single-column key. There is no migration tool: `init_db()` runs `metadata.create_all`, which never alters existing tables |
-| Reservations | Pending `TransferRequest`s hold reservation tokens issued by `Storage`'s `ReservationProvider` (in memory by default). Saving the requests without the reservations would leave stale tokens after a restart |
+| Transfer requests | Never pending between calls. `Storage.handle_transfer_requests` resolves, reserves, moves and removes each request inside one locked call, and a request that isn't ready raises `NotImplementedError`. The store only holds a request while it is being processed, so no request or reservation outlives a restart |
+| Transfer atomicity | One transfer writes the source location, the destination location and the container as separate commits. A crash partway through can take a container out of its source without placing it in the destination. Harmless in memory, but data loss on a live layout |
 
 ## Design
 
 ### Two modes
 
-- **Live** is the layout saved in Postgres. Containers and pending transfer requests are saved too. Real callers (and later, API-key clients from rollout Phase 3) write here. Simulation endpoints return `409 {"code": "layout_is_live"}` for a live layout.
+- **Live** is the layout saved in Postgres. Containers are saved too. Real callers (and later, API-key clients from rollout Phase 3) write here. Simulation endpoints return `409 {"code": "layout_is_live"}` for a live layout.
 - **Simulation** is created from a live layout with `POST /v2/layouts/{id}/simulations`. It copies the source layout's locations, and by default its current containers, into a `Storage` that lives only in memory, registered under a new ID. It's never written to Postgres, which:
   - **guarantees isolation:** no code path from a simulation reaches the live tables;
   - **keeps the simulator fast:** the simulator writes on every move, and none of those writes go to the database;
@@ -52,9 +53,9 @@ The v1 routers become layout-scoped under `/v2/layouts/{layout_id}/…`, and eac
 
 ### Persistence (live only)
 
-- **`SqlContainerDataStore`** follows `SqlLocationDataStore`'s design: scoped to one layout, with an in-process cache that loads lazily. A `Container` is stored as JSON (`uom`, `contents`, `uom_capacities`, `resource_qualifier`, `uom_qualifier`) using explicit serialize and parse functions, not pickle, so a renamed class can't make saved rows unreadable. Lookups by ID normalize to `str`, because location slots store container IDs as strings once saved.
-- **`SqlTransferRequestDataStore`** stores only *pending* requests in `transfers` (`status='pending'`). `criteria` is JSON (nested `ContainerQualifier`/`LocationQualifier`). Serializing it is the hardest part of this spec; see Open questions.
-- **On startup**, a live layout reloads its pending requests and acquires their reservations again. A request that can't be re-reserved is marked `failed` and logged. It is never silently dropped.
+- **`SqlContainerDataStore`** follows `SqlLocationDataStore`'s design: scoped to one layout, with an in-process cache that loads lazily. A `Container` is stored as JSON (`uom`, `contents`, `uom_capacities`, `resource_qualifier`, `uom_qualifier`, `details`) through explicit encode and decode functions (`sql/container_codec.py`), not pickle, so a renamed class can't make saved rows unreadable. Nested ids keep their type, because `Resource`/`UnitOfMeasure` compare by id and qualifier lists rely on that. Lookups by ID normalize to `str`, because location slots store container IDs as strings once saved. Migration 0003 replaces `uom_name` with a full `uom` column, adds the qualifier and `details` columns, and drops `location_id`, since placement lives in the location's slots.
+- **Transfer requests stay in memory.** They never outlive the call that creates them (see Current state), so there's nothing pending to save or to re-reserve on startup. Revisit this if requests are ever queued for later processing, which is one of the options in the TODO at `storage.py:468`.
+- **Each transfer is one transaction** (phase 2b). The location and container stores share one session for the length of a transfer, so a crash leaves either the whole move applied or none of it.
 
 ### Schema and migrations
 
@@ -69,7 +70,9 @@ The v1 routers become layout-scoped under `/v2/layouts/{layout_id}/…`, and eac
 ## Phases (one PR each)
 
 1. **Migrations:** Alembic, a baseline migration, and the container/transfer key fix.
-2. **Persistence:** both SQL stores, connected in `LayoutManager` for live layouts, plus re-reservation on startup.
+2. **Persistence:**
+   - **2a:** `SqlContainerDataStore`, migration 0003, and `LayoutManager` connecting it for live layouts.
+   - **2b:** each transfer's writes in a single transaction.
 3. **Per-layout events:** `Storage.layout_id`, the ID in every payload, and filtering in the bus and heatmap tracker.
 4. **Layout-scoped routes:** port the v1 routers under `/v2/layouts/{id}/…`.
 5. **Simulations:** the copy endpoint, an in-memory registry in `LayoutManager`, the mode guard, and simulate and generate routes that work only on a copy.
@@ -83,13 +86,12 @@ The v1 routers become layout-scoped under `/v2/layouts/{layout_id}/…`, and eac
 
 ## Open questions
 
-- **Transfer criteria serialization:** `TransferRequestCriteria` nests qualifiers, a `Container`, and `PatternMatchQualifier`s from `cooptools`. If clean JSON round-tripping needs changes to those classes, make them in cooptools (an owned repo) rather than in a coopstorage-side copy.
 - **Simulation limits:** cap the number of simulations per layout, and set an idle TTL, so a single-replica service can't run out of memory.
 
 ## Test cases
 
-- A live layout's containers and pending transfer requests survive a `LayoutManager` restart against the same database.
-- After a restart, a pending request whose reservation can't be acquired again ends up `failed`, not lost.
+- A live layout's containers, including UoM dimensions, qualifiers and details, survive a `LayoutManager` restart against the same database. (2a)
+- A failure partway through a transfer leaves the source location, the destination location and the container exactly as they were before it. (2b)
 - A simulation copied with containers starts with the same container placement as its source. Starting the simulator and generating containers leaves the source's rows unchanged (checked by comparing the database before and after).
 - `generate` and `simulate/start` against a live layout return `409 layout_is_live`.
 - Two layouts reusing the same container ID don't collide.

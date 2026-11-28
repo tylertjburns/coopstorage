@@ -6,6 +6,7 @@ import uuid
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, inspect, text
 
 from coopstorage.storage.loc_load.data import migrations
@@ -29,10 +30,13 @@ class TestMigrations(unittest.TestCase):
         with self.engine.connect() as conn:
             return MigrationContext.configure(conn).get_current_revision()
 
+    def _head(self):
+        return ScriptDirectory.from_config(migrations.alembic_config(self.engine)).get_current_head()
+
     def test_empty_database_upgrades_to_match_tables(self):
         migrations.upgrade(self.engine)
         self.assertEqual(self._schema_diff(), [])
-        self.assertEqual(self._revision(), '0002_layout_scoped_containers')
+        self.assertEqual(self._revision(), self._head())
 
     def test_pre_migration_database_is_stamped_then_upgraded(self):
         # Rebuild what the old create_all-based init_db left behind: baseline tables, no alembic_version.
@@ -43,7 +47,7 @@ class TestMigrations(unittest.TestCase):
         migrations.upgrade(self.engine)
 
         self.assertEqual(self._schema_diff(), [])
-        self.assertEqual(self._revision(), '0002_layout_scoped_containers')
+        self.assertEqual(self._revision(), self._head())
 
     def test_upgrade_is_idempotent(self):
         migrations.upgrade(self.engine)
@@ -68,7 +72,7 @@ class TestMigrations(unittest.TestCase):
                 layout_id = uuid.uuid4().hex
                 conn.execute(text("INSERT INTO layouts (id, name) VALUES (:id, :name)"),
                              {'id': layout_id, 'name': name})
-                conn.execute(text("INSERT INTO containers (id, layout_id) VALUES ('c1', :id)"), {'id': layout_id})
+                conn.execute(text("INSERT INTO containers (id, layout_id, uom) VALUES ('c1', :id, '{}')"), {'id': layout_id})
             self.assertEqual(conn.execute(text('SELECT COUNT(*) FROM containers')).scalar(), 2)
 
 
