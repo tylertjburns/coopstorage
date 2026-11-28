@@ -61,16 +61,17 @@ containers = Table(
     Column('id', String(255), nullable=False),
     Column('layout_id', Uuid(as_uuid=True),
            ForeignKey('layouts.id', ondelete='CASCADE'), nullable=False),
-    Column('uom_name', String(100)),
+    # JSON layout of each column: sql/container_codec.py. Placement lives in location slots.
+    Column('uom', JSON, nullable=False),
     Column('weight', Float),
     Column('contents', JSON, default=list),
     Column('uom_capacities', JSON, default=list),
-    Column('location_id', String(255)),
+    Column('resource_qualifier', JSON),
+    Column('uom_qualifier', JSON),
+    Column('details', JSON),
     Column('updated_at', DateTime(timezone=True), server_default=sa_text('CURRENT_TIMESTAMP')),
     PrimaryKeyConstraint('id', 'layout_id', name='pk_containers'),
 )
-
-Index('ix_containers_placement', containers.c.location_id, containers.c.layout_id)
 
 # container_id has no foreign key: a container moving between layouts changes its key.
 transfers = Table(
