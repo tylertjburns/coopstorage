@@ -438,76 +438,87 @@ class Storage:
         _resolved_evaluator = unblock_dest_evaluator if unblock_dest_evaluator is not None else evaluators.random_score
         with self._lock:
             for criteria in transfer_request_criteria:
-                # Each top-level criteria gets a fresh unblock chain; recursive calls inherit.
-                unblocking = _unblocking_ids if _unblocking_ids is not None else set()
+                # One transaction per criteria: its moves, including the unblocking moves made by
+                # recursive calls (which join it), commit together or not at all.
+                with self._data_store.transaction():
+                    self._handle_transfer_request_criteria(criteria, dest_loc_evaluator, _resolved_evaluator,
+                                                           container_evaluator, _unblocking_ids)
 
-                request = self.resolve_transfer_request_criteria(
-                    criteria=criteria,
-                    dest_loc_evaluator=dest_loc_evaluator,
-                    container_evaluator=container_evaluator
+    def _handle_transfer_request_criteria(self, criteria: TransferRequestCriteria,
+                                          dest_loc_evaluator: Optional[Callable[[Location], float]],
+                                          unblock_dest_evaluator: Callable[[Location], float],
+                                          container_evaluator: Optional[Callable[[dcs.Container], float]],
+                                          _unblocking_ids: Optional[set]):
+        # Each top-level criteria gets a fresh unblock chain; recursive calls inherit.
+        unblocking = _unblocking_ids if _unblocking_ids is not None else set()
+
+        request = self.resolve_transfer_request_criteria(
+            criteria=criteria,
+            dest_loc_evaluator=dest_loc_evaluator,
+            container_evaluator=container_evaluator
+        )
+
+        # Reserve before unblocking — dest_loc is recorded in TransferRequestsData,
+        # so _unblock's reserved=False dest filter will naturally exclude it.
+        try:
+            request = request.acquire_reservations(self._reservation_provider)
+        except ReservationFailedError as e:
+            if isinstance(e.__cause__, RateLimitedError):
+                logger.error(
+                    f"Reservation rate-limited (retryAfter={e.__cause__.retry_after:.1f}s) — "
+                    f"abandoning transfer request batch"
                 )
+                raise
+            if isinstance(e.__cause__, AuthError):
+                logger.error(
+                    f"Reservation auth forbidden (status={e.__cause__.status_code}) — "
+                    f"abandoning transfer request batch"
+                )
+                raise
 
-                # Reserve before unblocking — dest_loc is recorded in TransferRequestsData,
-                # so _unblock's reserved=False dest filter will naturally exclude it.
-                try:
-                    request = request.acquire_reservations(self._reservation_provider)
-                except ReservationFailedError as e:
-                    if isinstance(e.__cause__, RateLimitedError):
-                        logger.error(
-                            f"Reservation rate-limited (retryAfter={e.__cause__.retry_after:.1f}s) — "
-                            f"abandoning transfer request batch"
-                        )
-                        raise
-                    if isinstance(e.__cause__, AuthError):
-                        logger.error(
-                            f"Reservation auth forbidden (status={e.__cause__.status_code}) — "
-                            f"abandoning transfer request batch"
-                        )
-                        raise
+            #TODO: Decide what to do with the transfer request. Options include:
+            # - Skip it and continue with the rest of the batch (current behavior)
+            # - Retry with exponential backoff until it succeeds or a max retry count is reached
+            # - Fail the entire batch immediately (probably not ideal)
+            # - Queue it for later processing by a background worker that handles retries
 
-                    #TODO: Decide what to do with the transfer request. Options include:
-                    # - Skip it and continue with the rest of the batch (current behavior)
-                    # - Retry with exponential backoff until it succeeds or a max retry count is reached
-                    # - Fail the entire batch immediately (probably not ideal)
-                    # - Queue it for later processing by a background worker that handles retries
+            #for now, we'll just log the error and skip the request
+            logger.error(f"Reservation failed — skipping request: {e}")
+            return
+        self._data_store.TransferRequestsData.add([request])
+        self._data_store.ContainersData.add_or_update(containers=[request.container])
+        pub.sendMessage(StorageTopic.TRANSFER_REQUEST_ADDED.value, payload={
+            'transfer_request_id': str(request.get_id()),
+            'container_id':        str(request.container.id),
+            'source_loc_id':       str(request.source_loc.Id) if request.source_loc else None,
+            'dest_loc_id':         str(request.dest_loc.Id)   if request.dest_loc   else None,
+        })
 
-                    #for now, we'll just log the error and skip the request
-                    logger.error(f"Reservation failed — skipping request: {e}")
-                    continue
-                self._data_store.TransferRequestsData.add([request])
-                self._data_store.ContainersData.add_or_update(containers=[request.container])
-                pub.sendMessage(StorageTopic.TRANSFER_REQUEST_ADDED.value, payload={
-                    'transfer_request_id': str(request.get_id()),
-                    'container_id':        str(request.container.id),
-                    'source_loc_id':       str(request.source_loc.Id) if request.source_loc else None,
-                    'dest_loc_id':         str(request.dest_loc.Id)   if request.dest_loc   else None,
-                })
+        if request.source_loc is not None:
+            unblocking.add(str(request.container.id))
+            self._unblock(request.container,
+                          request.source_loc,
+                          unblock_dest_evaluator,
+                          unblocking)
+            # Refresh source_loc — _unblock modifies the location in the data store
+            # (removes blockers); the snapshot captured before unblocking is stale.
+            src_id = request.source_loc.get_id()
+            request = replace(request, source_loc=self._data_store.LocationsData.get(ids=[src_id])[src_id])
 
-                if request.source_loc is not None:
-                    unblocking.add(str(request.container.id))
-                    self._unblock(request.container,
-                                  request.source_loc,
-                                  _resolved_evaluator,
-                                  unblocking)
-                    # Refresh source_loc — _unblock modifies the location in the data store
-                    # (removes blockers); the snapshot captured before unblocking is stale.
-                    src_id = request.source_loc.get_id()
-                    request = replace(request, source_loc=self._data_store.LocationsData.get(ids=[src_id])[src_id])
-
-                if request.Ready:
-                    self._handle_transfer_request(request)
-                    self._data_store.TransferRequestsData.remove(requests=[request])
-                    pub.sendMessage(StorageTopic.TRANSFER_REQUEST_COMPLETED.value, payload={
-                        'transfer_request_id': str(request.get_id()),
-                    })
-                    dest_deletes = request.dest_loc is not None and request.dest_loc.Meta.delete_on_receive
-                    if request.criteria.delete_container_on_transfer or dest_deletes:
-                        self._data_store.ContainersData.remove(containers=[request.container])
-                        pub.sendMessage(StorageTopic.CONTAINER_REMOVED.value,
-                                        payload={'id': str(request.container.id)})
-                else:
-                    logger.error(f"Transfer request not ready: \n{pprint.pformat(request)}")
-                    raise NotImplementedError()
+        if request.Ready:
+            self._handle_transfer_request(request)
+            self._data_store.TransferRequestsData.remove(requests=[request])
+            pub.sendMessage(StorageTopic.TRANSFER_REQUEST_COMPLETED.value, payload={
+                'transfer_request_id': str(request.get_id()),
+            })
+            dest_deletes = request.dest_loc is not None and request.dest_loc.Meta.delete_on_receive
+            if request.criteria.delete_container_on_transfer or dest_deletes:
+                self._data_store.ContainersData.remove(containers=[request.container])
+                pub.sendMessage(StorageTopic.CONTAINER_REMOVED.value,
+                                payload={'id': str(request.container.id)})
+        else:
+            logger.error(f"Transfer request not ready: \n{pprint.pformat(request)}")
+            raise NotImplementedError()
 
     def clear_all(self) -> dict:
         """Remove all containers and locations, fire CONTAINER_REMOVED events,

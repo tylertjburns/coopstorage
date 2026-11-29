@@ -36,6 +36,10 @@ class SqlContainerDataStore:
         self._cache: Dict[str, dcs.Container] = {}
         self._cache_valid = False
 
+    def invalidate_cache(self):
+        self._cache = {}
+        self._cache_valid = False
+
     def _ensure_cache(self):
         if not self._cache_valid:
             with self._session_factory() as sess:

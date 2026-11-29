@@ -1,6 +1,6 @@
 # Spec 001 — Live and simulated layouts
 
-> **Status:** PENDING — phases 1 (migrations) and 2a (container persistence) done
+> **Status:** PENDING — phases 1 (migrations) and 2 (container persistence, atomic transfers) done
 > **Criticality:** P1 for the hosted service. Today a redeploy wipes every container, and the simulator writes into the same storage that real callers would use.
 > **Effort:** L (phases 1–6, each its own PR)
 > **Prerequisites:** none. Rollout Phase 4 (tenant scoping) builds on this spec's layout-scoped routes and migration tooling.
@@ -56,6 +56,8 @@ The v1 routers become layout-scoped under `/v2/layouts/{layout_id}/…`, and eac
 - **`SqlContainerDataStore`** follows `SqlLocationDataStore`'s design: scoped to one layout, with an in-process cache that loads lazily. A `Container` is stored as JSON (`uom`, `contents`, `uom_capacities`, `resource_qualifier`, `uom_qualifier`, `details`) through explicit encode and decode functions (`sql/container_codec.py`), not pickle, so a renamed class can't make saved rows unreadable. Nested ids keep their type, because `Resource`/`UnitOfMeasure` compare by id and qualifier lists rely on that. Lookups by ID normalize to `str`, because location slots store container IDs as strings once saved. Migration 0003 replaces `uom_name` with a full `uom` column, adds the qualifier and `details` columns, and drops `location_id`, since placement lives in the location's slots.
 - **Transfer requests stay in memory.** They never outlive the call that creates them (see Current state), so there's nothing pending to save or to re-reserve on startup. Revisit this if requests are ever queued for later processing, which is one of the options in the TODO at `storage.py:468`.
 - **Each transfer is one transaction** (phase 2b). The location and container stores share one session for the length of a transfer, so a crash leaves either the whole move applied or none of it.
+  - **How:** `sql/session_scope.py` makes `get_session()` join an open `transaction()`. `StorageDataStore.transaction()` opens one per transfer criteria, and recursive unblocking moves join it. On rollback the stores' caches are dropped, so the next read reloads from the database.
+  - **Limitation:** events still publish as each write happens, so a rolled-back transfer's `CONTAINER_MOVED` has already gone out to SSE subscribers. Phase 3 should hold events until the transaction commits.
 
 ### Schema and migrations
 
@@ -73,7 +75,7 @@ The v1 routers become layout-scoped under `/v2/layouts/{layout_id}/…`, and eac
 2. **Persistence:**
    - **2a:** `SqlContainerDataStore`, migration 0003, and `LayoutManager` connecting it for live layouts.
    - **2b:** each transfer's writes in a single transaction.
-3. **Per-layout events:** `Storage.layout_id`, the ID in every payload, and filtering in the bus and heatmap tracker.
+3. **Per-layout events:** `Storage.layout_id`, the ID in every payload, filtering in the bus and heatmap tracker, and publishing a transfer's events only after its transaction commits.
 4. **Layout-scoped routes:** port the v1 routers under `/v2/layouts/{id}/…`.
 5. **Simulations:** the copy endpoint, an in-memory registry in `LayoutManager`, the mode guard, and simulate and generate routes that work only on a copy.
 6. **UI:** the layout picker offers **Open live** and **Simulate**, and the visualizer runs on whichever layout is selected.

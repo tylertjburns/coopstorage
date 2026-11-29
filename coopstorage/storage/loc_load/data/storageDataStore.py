@@ -1,7 +1,8 @@
 from cooptools.dataStore.inMemoryDataStore import InMemoryDataStore
 from cooptools.dataStore.dataStoreProtocol import DataStoreProtocol
 import coopstorage.storage.loc_load.qualifiers as qs
-from typing import Self, List, Iterable, Dict, Optional
+from contextlib import contextmanager
+from typing import Self, List, Iterable, Dict, Optional, Callable, ContextManager
 from coopstorage.storage.loc_load import dcs
 from coopstorage.storage.loc_load.location import Location
 from coopstorage.storage.loc_load.transferRequest import TransferRequest
@@ -116,13 +117,39 @@ class StorageDataStore:
     def __init__(self,
                  containers_data_store: DataStoreProtocol = None,
                  location_data_store: DataStoreProtocol = None,
-                 transfer_request_data_store: DataStoreProtocol = None
+                 transfer_request_data_store: DataStoreProtocol = None,
+                 transaction_factory: Optional[Callable[[], ContextManager]] = None,
                  ):
+        """
+        transaction_factory: opens a transaction that the given stores join (e.g. a SQL db
+        module's `transaction`). Without one, transaction() is a no-op, as for in-memory stores.
+        """
+        self._raw_stores = [s for s in (containers_data_store, location_data_store, transfer_request_data_store)
+                            if s is not None]
+        self._transaction_factory = transaction_factory
         self._containers_data_store: ContainerDataStore = ContainerDataStore(data_store=containers_data_store or InMemoryDataStore())
         self._locs_data_store: LocationDataStore = LocationDataStore(
             data_store=location_data_store or InMemoryDataStore())
         self._transfer_requests_data_store: TransferRequestDataStore = TransferRequestDataStore(
             data_store=transfer_request_data_store or InMemoryDataStore())
+
+    @contextmanager
+    def transaction(self):
+        """
+        Every store write inside the block commits together or not at all. On rollback the
+        stores' caches are dropped, so the next read reloads what the database holds.
+        """
+        if self._transaction_factory is None:
+            yield
+            return
+        try:
+            with self._transaction_factory():
+                yield
+        except BaseException:
+            for store in self._raw_stores:
+                if hasattr(store, 'invalidate_cache'):
+                    store.invalidate_cache()
+            raise
 
     @property
     def ContainersData(self) -> ContainerDataStore:
