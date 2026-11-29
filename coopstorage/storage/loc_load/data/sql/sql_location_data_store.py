@@ -41,7 +41,7 @@ class SqlLocationDataStore:
 
     # ── Cache management ──────────────────────────────────────────────────────
 
-    def _invalidate_cache(self):
+    def invalidate_cache(self):
         self._loc_cache.clear()
         self._tree_cache.clear()
         self._cache_valid = False
@@ -135,7 +135,7 @@ class SqlLocationDataStore:
             raise DuplicateRecordException(
                 f"One or more locations already exist in layout {self._layout_id}"
             ) from exc
-        self._invalidate_cache()
+        self.invalidate_cache()
         return self
 
     def update(self, items: Iterable[Location]) -> 'SqlLocationDataStore':
@@ -201,7 +201,7 @@ class SqlLocationDataStore:
                 f"One or more locations already exist in layout {self._layout_id}"
             ) from exc
         if inserted_any:
-            self._invalidate_cache()
+            self.invalidate_cache()
         elif self._cache_valid:
             for loc in items_list:
                 self._loc_cache[str(loc.Id)] = loc
@@ -235,7 +235,7 @@ class SqlLocationDataStore:
             )
             if chan_ids:
                 sess.execute(delete(chan_table).where(chan_table.c.id.in_(list(chan_ids))))
-        self._invalidate_cache()
+        self.invalidate_cache()
         return self
 
     def get(
@@ -280,7 +280,7 @@ class SqlLocationDataStore:
             sess.execute(delete(loc_table).where(loc_table.c.layout_id == self._layout_id))
             if chan_ids:
                 sess.execute(delete(chan_table).where(chan_table.c.id.in_(list(chan_ids))))
-        self._invalidate_cache()
+        self.invalidate_cache()
         return self
 
     def __contains__(self, item) -> bool:

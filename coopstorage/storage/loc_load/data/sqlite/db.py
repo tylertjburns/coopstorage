@@ -1,9 +1,10 @@
 import logging
 import os
-from contextlib import contextmanager
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
+
+from coopstorage.storage.loc_load.data.sql.session_scope import SessionScope
 
 logger = logging.getLogger(__name__)
 
@@ -47,17 +48,13 @@ def init_db():
     logger.info("SQLite schema initialised")
 
 
-@contextmanager
-def get_session():
+def _session_maker() -> sessionmaker:
     global _SessionFactory
     if _SessionFactory is None:
         _SessionFactory = sessionmaker(bind=get_engine())
-    session = _SessionFactory()
-    try:
-        yield session
-        session.commit()
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()
+    return _SessionFactory
+
+
+_scope = SessionScope(_session_maker)
+get_session = _scope.get_session
+transaction = _scope.transaction
