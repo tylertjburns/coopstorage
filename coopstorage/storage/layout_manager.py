@@ -6,6 +6,7 @@ from coopstorage.storage.loc_load.data.layout_data_store import (
     ContainerDataStoreFactory, LayoutDataStore, LayoutRecord, LocationDataStoreFactory,
 )
 from coopstorage.storage.loc_load.data.storageDataStore import StorageDataStore
+from coopstorage.storage.loc_load.event_sink import EventSink
 from coopstorage.storage.loc_load.storage import Storage
 
 logger = logging.getLogger(__name__)
@@ -18,7 +19,8 @@ class LayoutManager:
     Backend-agnostic by injection: pass a LayoutDataStore and factories that
     build per-layout location and container DataStoreProtocols (containers stay
     in memory when no container factory is given), plus the backend's
-    transaction factory so each transfer's writes commit together. LayoutManager
+    transaction factory so each transfer's writes commit together, and optionally
+    the EventSink every layout's Storage publishes to (in-process by default). LayoutManager
     itself never imports a concrete backend. Use postgres_layout_manager() or
     sqlite_layout_manager() for the standard SQL-backed factories.
     """
@@ -29,11 +31,13 @@ class LayoutManager:
         location_data_store_factory: LocationDataStoreFactory,
         container_data_store_factory: Optional[ContainerDataStoreFactory] = None,
         transaction_factory: Optional[Callable[[], ContextManager]] = None,
+        event_sink: Optional[EventSink] = None,
     ):
         self._layout_data_store = layout_data_store
         self._location_data_store_factory = location_data_store_factory
         self._container_data_store_factory = container_data_store_factory
         self._transaction_factory = transaction_factory
+        self._event_sink = event_sink
         self._instances: Dict[str, Storage] = {}
 
     # ── Storage registry ──────────────────────────────────────────────────────
@@ -59,7 +63,9 @@ class LayoutManager:
                     tree.register(loc_id, **labels)
 
         storage = Storage(
+            id=layout_id,
             data_store=data_store,
+            event_sink=self._event_sink,
             location_map_tree=tree,
         )
         logger.info("Created Storage instance for layout %s (%d locations)",
@@ -94,7 +100,7 @@ class LayoutManager:
         self._layout_data_store.delete(layout_id)
 
 
-def postgres_layout_manager() -> LayoutManager:
+def postgres_layout_manager(event_sink: Optional[EventSink] = None) -> LayoutManager:
     """Return a LayoutManager backed by Postgres (DATABASE_URL must be set)."""
     from coopstorage.storage.loc_load.data.postgres.db import get_session, init_db, transaction
     from coopstorage.storage.loc_load.data.sql.sql_container_data_store import SqlContainerDataStore
@@ -107,10 +113,11 @@ def postgres_layout_manager() -> LayoutManager:
         location_data_store_factory=lambda layout_id: SqlLocationDataStore(layout_id, get_session),
         container_data_store_factory=lambda layout_id: SqlContainerDataStore(layout_id, get_session),
         transaction_factory=transaction,
+        event_sink=event_sink,
     )
 
 
-def sqlite_layout_manager(url: str = None) -> LayoutManager:
+def sqlite_layout_manager(url: str = None, event_sink: Optional[EventSink] = None) -> LayoutManager:
     """Return a LayoutManager backed by SQLite. Defaults to coopstorage_dev.db."""
     from coopstorage.storage.loc_load.data.sqlite import db as sqlite_db
     from coopstorage.storage.loc_load.data.sql.sql_container_data_store import SqlContainerDataStore
@@ -125,4 +132,5 @@ def sqlite_layout_manager(url: str = None) -> LayoutManager:
         location_data_store_factory=lambda layout_id: SqlLocationDataStore(layout_id, sqlite_db.get_session),
         container_data_store_factory=lambda layout_id: SqlContainerDataStore(layout_id, sqlite_db.get_session),
         transaction_factory=sqlite_db.transaction,
+        event_sink=event_sink,
     )

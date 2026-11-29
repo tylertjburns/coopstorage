@@ -1,12 +1,15 @@
+import json
 import os
 import tempfile
 import unittest
 from unittest import mock
 
 from cooptools.qualifiers import PatternMatchQualifier
+from sqlalchemy import text
 
 import coopstorage.storage.loc_load.channel_processors as cps
 import coopstorage.storage.loc_load.dcs as dcs
+from coopstorage.enums import StorageTopic
 from coopstorage.storage.layout_manager import sqlite_layout_manager
 from coopstorage.storage.loc_load.data.sqlite import db as sqlite_db
 from coopstorage.storage.loc_load.location import Location
@@ -34,18 +37,37 @@ _MOVE_C1_TO_DST = TransferRequestCriteria(
 )
 
 
+class _RecordingSink:
+    """
+    Records each event with the committed placement at the moment it was published. It reads on
+    its own connection: get_session() would join an open transaction and see uncommitted writes.
+    """
+
+    def __init__(self):
+        self.events = []
+
+    def publish(self, topic, payload):
+        with sqlite_db.get_engine().connect() as conn:
+            rows = conn.execute(text(
+                'SELECT l.id, c.slots FROM locations l JOIN channels c ON l.channel_id = c.id')).fetchall()
+        placement = {loc_id: [cid for cid in json.loads(slots) if cid is not None] for loc_id, slots in rows}
+        self.events.append((topic, payload, placement))
+
+
 class TestAtomicTransfers(unittest.TestCase):
 
     def setUp(self):
         fd, self._db_path = tempfile.mkstemp(suffix='.db')
         os.close(fd)
-        self.manager = sqlite_layout_manager(url=f'sqlite:///{self._db_path}')
+        self.sink = _RecordingSink()
+        self.manager = sqlite_layout_manager(url=f'sqlite:///{self._db_path}', event_sink=self.sink)
         self.layout_id = str(self.manager.create_layout('l1').id)
         self.storage = self.manager.get_storage(self.layout_id)
         self.storage.register_locs(locs=[_loc('SRC'), _loc('DST')])
         self.storage.handle_transfer_requests([
             TransferRequestCriteria(new_container=dcs.Container(id='C1'), dest_loc_query_args=_at('SRC')),
         ])
+        self.sink.events.clear()
 
     def tearDown(self):
         sqlite_db.get_engine().dispose()
@@ -79,6 +101,18 @@ class TestAtomicTransfers(unittest.TestCase):
         expected = {'SRC': ['C1'], 'DST': []}
         self.assertEqual(self._placement(self.storage), expected, 'in-process view after rollback')
         self.assertEqual(self._placement(self._reloaded()), expected, 'database after rollback')
+        self.assertEqual(self.sink.events, [], 'a rolled-back move publishes no events')
+
+    def test_committed_move_publishes_its_events_after_the_commit(self):
+        self.storage.handle_transfer_requests([_MOVE_C1_TO_DST])
+
+        moved = [(payload, placement) for topic, payload, placement in self.sink.events
+                 if topic == StorageTopic.CONTAINER_MOVED.value]
+        self.assertEqual(len(moved), 1)
+        payload, placement_when_published = moved[0]
+        self.assertEqual(payload['layout_id'], self.layout_id)
+        self.assertEqual(placement_when_published, {'SRC': [], 'DST': ['C1']},
+                         'the move was already committed when its event went out')
 
 
 if __name__ == '__main__':

@@ -20,13 +20,14 @@ class HeatmapRecord:
 
 class HeatmapTracker:
     """
-    Subscribes to PyPubSub reservation events and accumulates time-stamped
-    records per location.  Records carry both entry and expiry times so
-    callers can query for reservations that occurred in any time window.
+    Subscribes to PyPubSub reservation events for one storage (events from other
+    layouts are ignored) and accumulates time-stamped records per location.
+    Records carry both entry and expiry times so callers can query for
+    reservations that occurred in any time window.
     """
 
     def __init__(self, storage: Storage):
-        self._storage = storage
+        self._layout_id = str(storage.Id)
         self._records: list[HeatmapRecord] = []
         self._lock = threading.Lock()
 
@@ -37,10 +38,15 @@ class HeatmapTracker:
 
     # ── pypubsub handlers ─────────────────────────────────────────────────────
 
+    def _is_mine(self, payload) -> bool:
+        return payload.get('layout_id') in (None, self._layout_id)
+
     def _on_container_reserved(self, payload):
+        # location_id is where the container sat when reserved; events arrive after the
+        # transfer commits, when a lookup would already find it at its destination.
         cid    = str(payload.get('container_id', ''))
-        loc_id = self._find_container_location(cid)
-        if loc_id is None:
+        loc_id = payload.get('location_id')
+        if not self._is_mine(payload) or loc_id is None:
             return
         with self._lock:
             self._records.append(HeatmapRecord(
@@ -51,6 +57,8 @@ class HeatmapTracker:
             ))
 
     def _on_container_unreserved(self, payload):
+        if not self._is_mine(payload):
+            return
         cid = str(payload.get('container_id', ''))
         now = datetime.now(timezone.utc)
         with self._lock:
@@ -61,7 +69,7 @@ class HeatmapTracker:
 
     def _on_location_reserved(self, payload):
         lid = str(payload.get('location_id', ''))
-        if not lid:
+        if not lid or not self._is_mine(payload):
             return
         with self._lock:
             self._records.append(HeatmapRecord(
@@ -71,6 +79,8 @@ class HeatmapTracker:
             ))
 
     def _on_location_unreserved(self, payload):
+        if not self._is_mine(payload):
+            return
         lid = str(payload.get('location_id', ''))
         now = datetime.now(timezone.utc)
         with self._lock:
@@ -106,11 +116,3 @@ class HeatmapTracker:
             target[rec.location_id] = target.get(rec.location_id, 0) + 1
 
         return {'location': location_counts, 'load': load_counts}
-
-    # ── helpers ───────────────────────────────────────────────────────────────
-
-    def _find_container_location(self, container_id: str) -> Optional[str]:
-        for loc_id, loc in self._storage.get_locs().items():
-            if any(str(c) == container_id for c in loc.ContainerIds):
-                return str(loc_id)
-        return None

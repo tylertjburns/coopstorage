@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
@@ -12,13 +13,14 @@ logger = logging.getLogger(__name__)
 _SSE_KEEPALIVE_SECONDS = 15.0
 
 
-def events_router_factory(event_bus: StorageEventBus) -> APIRouter:
+def events_router_factory(event_bus: StorageEventBus, layout_id: Optional[str] = None) -> APIRouter:
+    """Subscribers created here receive only layout_id's events (all events when None)."""
     router = APIRouter()
 
     @router.post("/subscribe")
     def post_subscribe() -> dict:
         """Register a new subscriber. Returns a subscriber_id for use with /events and /unsubscribe."""
-        return {"subscriber_id": event_bus.subscribe()}
+        return {"subscriber_id": event_bus.subscribe(layout_id=layout_id)}
 
     @router.get("/events/{subscriber_id}")
     async def get_events(subscriber_id: str):

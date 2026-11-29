@@ -1,6 +1,6 @@
 # Spec 001 — Live and simulated layouts
 
-> **Status:** PENDING — phases 1 (migrations) and 2 (container persistence, atomic transfers) done
+> **Status:** PENDING — phases 1 (migrations), 2 (container persistence, atomic transfers) and 3 (per-layout events) done
 > **Criticality:** P1 for the hosted service. Today a redeploy wipes every container, and the simulator writes into the same storage that real callers would use.
 > **Effort:** L (phases 1–6, each its own PR)
 > **Prerequisites:** none. Rollout Phase 4 (tenant scoping) builds on this spec's layout-scoped routes and migration tooling.
@@ -35,8 +35,10 @@
 
 ### Identity and events
 
-- `Storage` gains a `layout_id`, and every published payload carries it.
-- `StorageEventBus` subscriptions and `HeatmapTracker` filter by `layout_id`. One process-wide bus stays; a subscriber picks a layout when it subscribes.
+- `Storage` gains a `layout_id`, and every event payload carries it.
+- **`EventSink` interface:** `Storage` publishes through an injected `EventSink` instead of calling PyPubSub directly. Inside a transaction the sink buffers events and publishes them when the transaction commits; on rollback it drops them, so subscribers never see a move that didn't happen. Outside a transaction (in-memory stores) it publishes straight away, as today.
+- **`InProcessEventSink`** (the default) publishes to PyPubSub as now. `StorageEventBus` subscriptions and `HeatmapTracker` filter by `layout_id`; one process-wide bus stays, and a subscriber picks a layout when it subscribes. This keeps coopstorage self-contained as a library, locally and in tests.
+- **`CoopPlatformEventSink`** (later, not in this spec's phases) publishes the same events to CoopPlatform's Events module ([CoopPlatform Spec 33, Amendment A](https://github.com/tylertjburns/CoopPlatform/blob/master/docs/specs/pending/33-events-service.md)) as app `coopstorage` with channel `layout:{id}`. Simulation events are sent with `persist: false`. The browser then streams from CoopPlatform using a stream token minted by coopstorage's backend. It's selected by configuration, and the in-process sink stays the default. It waits on Spec 33 with Amendment A being built, plus the shared Python publisher client (A5).
 
 ### Routes
 
@@ -57,7 +59,7 @@ The v1 routers become layout-scoped under `/v2/layouts/{layout_id}/…`, and eac
 - **Transfer requests stay in memory.** They never outlive the call that creates them (see Current state), so there's nothing pending to save or to re-reserve on startup. Revisit this if requests are ever queued for later processing, which is one of the options in the TODO at `storage.py:468`.
 - **Each transfer is one transaction** (phase 2b). The location and container stores share one session for the length of a transfer, so a crash leaves either the whole move applied or none of it.
   - **How:** `sql/session_scope.py` makes `get_session()` join an open `transaction()`. `StorageDataStore.transaction()` opens one per transfer criteria, and recursive unblocking moves join it. On rollback the stores' caches are dropped, so the next read reloads from the database.
-  - **Limitation:** events still publish as each write happens, so a rolled-back transfer's `CONTAINER_MOVED` has already gone out to SSE subscribers. Phase 3 should hold events until the transaction commits.
+  - **Limitation:** events still publish as each write happens, so a rolled-back transfer's `CONTAINER_MOVED` has already gone out to SSE subscribers. Phase 3's `EventSink` holds events until the transaction commits.
 
 ### Schema and migrations
 
@@ -75,7 +77,7 @@ The v1 routers become layout-scoped under `/v2/layouts/{layout_id}/…`, and eac
 2. **Persistence:**
    - **2a:** `SqlContainerDataStore`, migration 0003, and `LayoutManager` connecting it for live layouts.
    - **2b:** each transfer's writes in a single transaction.
-3. **Per-layout events:** `Storage.layout_id`, the ID in every payload, filtering in the bus and heatmap tracker, and publishing a transfer's events only after its transaction commits.
+3. **Per-layout events:** `Storage.layout_id` and the ID in every payload; the `EventSink` interface with commit-time publishing; `InProcessEventSink` with per-layout filtering in the bus and heatmap tracker. The CoopPlatform sink is a follow-on, not part of this phase.
 4. **Layout-scoped routes:** port the v1 routers under `/v2/layouts/{id}/…`.
 5. **Simulations:** the copy endpoint, an in-memory registry in `LayoutManager`, the mode guard, and simulate and generate routes that work only on a copy.
 6. **UI:** the layout picker offers **Open live** and **Simulate**, and the visualizer runs on whichever layout is selected.
@@ -85,6 +87,7 @@ The v1 routers become layout-scoped under `/v2/layouts/{layout_id}/…`, and eac
 - Tenant scoping of layouts (rollout Phase 4). The route shape here is chosen so a later `tenant_id` filter only changes `LayoutManager`'s lookups.
 - Saving simulations, or turning a simulation into a live layout.
 - Deleting the v1 global-storage routes (a follow-up once phase 6 ships).
+- `CoopPlatformEventSink` and moving the visualizer's stream to CoopPlatform. That waits on CoopPlatform Spec 33 + Amendment A, and gets its own spec here when that's built.
 
 ## Open questions
 
@@ -98,6 +101,7 @@ The v1 routers become layout-scoped under `/v2/layouts/{layout_id}/…`, and eac
 - `generate` and `simulate/start` against a live layout return `409 layout_is_live`.
 - Two layouts reusing the same container ID don't collide.
 - An SSE subscriber on layout A gets no events from layout B.
+- A rolled-back transfer publishes no events; a committed one publishes them once, after the commit.
 - Deleting a live layout cascades to its containers and transfers.
 - Alembic upgrades an empty database, and a database created by the old `create_all`, to the same schema.
 
