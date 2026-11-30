@@ -6,8 +6,8 @@ import logging
 from pprint import pformat
 from typing import Callable, Optional, Self, Dict
 from coopstorage.storage.loc_load.reservation_provider import ReservationProvider, ReservationFailedError, RateLimitedError
-from pubsub import pub
 from coopstorage.enums import StorageTopic
+from coopstorage.storage.loc_load.event_sink import Publisher, publish_in_process
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +56,8 @@ class TransferRequest(dcs.BaseIdentifiedDataClass):
 
         raise ValueError(f"Unhandled Transfer Request \n{pformat(self)}")
 
-    def release_reservations(self, reservation_provider: ReservationProvider) -> None:
+    def release_reservations(self, reservation_provider: ReservationProvider,
+                             publish: Publisher = publish_in_process) -> None:
         requester = str(self.get_id())
         if self.container_reservation_token is not None:
             try:
@@ -65,7 +66,7 @@ class TransferRequest(dcs.BaseIdentifiedDataClass):
                 logger.error(f"Container unreserve failed (rate-limited): container={self.container.id} requester={requester} — {exc}")
                 released = False
             if released:
-                pub.sendMessage(StorageTopic.CONTAINER_UNRESERVED.value, payload={
+                publish(StorageTopic.CONTAINER_UNRESERVED.value, payload={
                     'container_id': str(self.container.id),
                     'transfer_request_id': requester,
                 })
@@ -81,7 +82,7 @@ class TransferRequest(dcs.BaseIdentifiedDataClass):
                 logger.error(f"Dest unreserve failed (rate-limited): dest_loc={self.dest_loc.Id} requester={requester} — {exc}")
                 released = False
             if released:
-                pub.sendMessage(StorageTopic.LOCATION_UNRESERVED.value, payload={
+                publish(StorageTopic.LOCATION_UNRESERVED.value, payload={
                     'location_id': str(self.dest_loc.Id),
                     'transfer_request_id': requester,
                 })
@@ -91,7 +92,8 @@ class TransferRequest(dcs.BaseIdentifiedDataClass):
                     f"dest_loc={self.dest_loc.Id} requester={requester}"
                 )
 
-    def acquire_reservations(self, reservation_provider: ReservationProvider) -> 'TransferRequest':
+    def acquire_reservations(self, reservation_provider: ReservationProvider,
+                             publish: Publisher = publish_in_process) -> 'TransferRequest':
         requester = str(self.get_id())
         container_id = str(self.container.id)
         logger.debug(f"Reserving container={container_id} requester={requester}")
@@ -101,13 +103,14 @@ class TransferRequest(dcs.BaseIdentifiedDataClass):
         container_token = reservation_provider.reserve(container_id, requester, resource_type="container")
         if container_token is not None:
             logger.debug(f"Container reservation OK: container={container_id} token={container_token}")
-            pub.sendMessage(StorageTopic.CONTAINER_RESERVED.value, payload={
+            publish(StorageTopic.CONTAINER_RESERVED.value, payload={
                 'container_id': container_id,
+                'location_id': str(self.source_loc.Id) if self.source_loc is not None else None,
                 'transfer_request_id': requester,
             })
         else:
             logger.warning(f"Container reservation FAILED: container={container_id} requester={requester}")
-            pub.sendMessage(StorageTopic.RESERVATION_FAILED.value, payload={
+            publish(StorageTopic.RESERVATION_FAILED.value, payload={
                 'transfer_request_id': requester,
                 'failed_resource': 'container',
             })
@@ -125,13 +128,13 @@ class TransferRequest(dcs.BaseIdentifiedDataClass):
                 raise
             if dest_token is not None:
                 logger.debug(f"Dest reservation OK: dest_loc={dest_id} token={dest_token}")
-                pub.sendMessage(StorageTopic.LOCATION_RESERVED.value, payload={
+                publish(StorageTopic.LOCATION_RESERVED.value, payload={
                     'location_id': dest_id,
                     'transfer_request_id': requester,
                 })
             else:
                 logger.warning(f"Dest reservation FAILED: dest_loc={dest_id} requester={requester}")
-                pub.sendMessage(StorageTopic.RESERVATION_FAILED.value, payload={
+                publish(StorageTopic.RESERVATION_FAILED.value, payload={
                     'transfer_request_id': requester,
                     'failed_resource': 'destination',
                 })

@@ -10,7 +10,8 @@ import coopstorage.storage.loc_load.dcs as dcs
 import coopstorage.storage.loc_load.exceptions as errs
 import coopstorage.storage.loc_load.container_state_mutations as csm
 import coopstorage.storage.loc_load.evaluators as evaluators
-from typing import Dict, Iterable, Callable, List, Optional, Type, Tuple
+from contextlib import contextmanager
+from typing import Any, Dict, Iterable, Callable, List, Optional, Type, Tuple
 from cooptools.protocols import UniqueIdentifier
 from coopstorage.storage.loc_load.location import Location
 import coopstorage.storage.loc_load.qualifiers as qs
@@ -20,8 +21,8 @@ import cooptools.common as comm
 from coopstorage.storage.loc_load import data as data
 from cooptools.qualifiers import PatternMatchQualifier, WhiteBlackListQualifier
 
-from pubsub import pub
 from coopstorage.enums import StorageTopic
+from coopstorage.storage.loc_load.event_sink import EventSink, InProcessEventSink
 
 logger = logging.getLogger(__name__)
 
@@ -56,9 +57,18 @@ class Storage:
                  locs: Iterable[Location] = None,
                  id: UniqueIdentifier = None,
                  location_map_tree=None,
-                 reservation_provider: ReservationProvider = None):
+                 reservation_provider: ReservationProvider = None,
+                 event_sink: EventSink = None):
+        """
+        id: this storage's identity, carried as `layout_id` in every event it publishes.
+            LayoutManager passes the layout id; otherwise a random UUID.
+        event_sink: where events go; defaults to in-process PyPubSub.
+        """
 
         self._lock = threading.RLock()
+        self._event_sink = event_sink or InProcessEventSink()
+        # Events held while a transfer's transaction is open; None when not holding.
+        self._held_events: Optional[List[Tuple[str, Dict[str, Any]]]] = None
         self._reservation_provider = reservation_provider or PassthroughReservationProvider()
         self._data_store = data_store if data_store is not None else data.StorageDataStore()
 
@@ -67,6 +77,37 @@ class Storage:
         self._location_map_tree = location_map_tree if location_map_tree is not None else LocationMapTree()
         self.register_locs(locs)
         self.register_containers(containers)
+
+    @property
+    def Id(self) -> UniqueIdentifier:
+        return self._id
+
+    def _publish(self, topic: str, payload: Dict[str, Any]) -> None:
+        payload = {**payload, 'layout_id': str(self._id)}
+        if self._held_events is not None:
+            self._held_events.append((topic, payload))
+        else:
+            self._event_sink.publish(topic, payload)
+
+    @contextmanager
+    def _events_held_until_done(self):
+        """
+        Hold events published in the block and send them once it completes; drop them if it
+        raises, so subscribers never see a move that was rolled back. Nested blocks join the
+        outer one. Callers hold self._lock, so no other thread publishes meanwhile.
+        """
+        if self._held_events is not None:
+            yield
+            return
+        self._held_events = []
+        try:
+            yield
+        except BaseException:
+            self._held_events = None
+            raise
+        held, self._held_events = self._held_events, None
+        for topic, payload in held:
+            self._event_sink.publish(topic, payload)
 
     @staticmethod
     def from_meta(location_type_counts: Iterable[Tuple[dcs.LocationMeta, int]],
@@ -106,7 +147,7 @@ class Storage:
                         tree_path = self._location_map_tree.get_path(loc.Id)
                     except (KeyError, AttributeError):
                         tree_path = None
-                    pub.sendMessage(StorageTopic.LOCATION_REGISTERED.value, payload={
+                    self._publish(StorageTopic.LOCATION_REGISTERED.value, payload={
                         'id': str(loc.Id),
                         'coords': list(loc.Coords),
                         'meta': {
@@ -154,7 +195,7 @@ class Storage:
             if containers is not None:
                 self._data_store.ContainersData.add(containers)
                 for c in containers:
-                    pub.sendMessage(StorageTopic.CONTAINER_REGISTERED.value, payload={
+                    self._publish(StorageTopic.CONTAINER_REGISTERED.value, payload={
                         'id': str(c.id),
                         'uom': c.uom.name,
                         'contents': [
@@ -187,7 +228,7 @@ class Storage:
             container = self._data_store.ContainersData.get(ids=[container_id])[container_id]
             updated = csm.add_content_to_container(container, contents)
             self._data_store.ContainersData.add_or_update([updated])
-            pub.sendMessage(StorageTopic.CONTENT_CHANGED.value, payload={
+            self._publish(StorageTopic.CONTENT_CHANGED.value, payload={
                 'container_id': str(container_id),
                 'loc_id': str(loc_id),
                 'contents': [
@@ -209,7 +250,7 @@ class Storage:
             container = self._data_store.ContainersData.get(ids=[container_id])[container_id]
             updated = csm.remove_content_from_container(container, content)
             self._data_store.ContainersData.add_or_update([updated])
-            pub.sendMessage(StorageTopic.CONTENT_CHANGED.value, payload={
+            self._publish(StorageTopic.CONTENT_CHANGED.value, payload={
                 'container_id': str(container_id),
                 'loc_id': str(loc_id),
                 'contents': [
@@ -414,17 +455,17 @@ class Storage:
             dest_txt = f" to {transfer_request.dest_loc.Id}"
 
         logger.info(f"Container {transfer_request.container.id} transferred{source_txt}{dest_txt}")
-        pub.sendMessage(StorageTopic.CONTAINER_MOVED.value,
+        self._publish(StorageTopic.CONTAINER_MOVED.value,
                         payload=_build_transfer_payload(transfer_request, updated_src, updated_dst))
-        transfer_request.release_reservations(self._reservation_provider)
+        transfer_request.release_reservations(self._reservation_provider, publish=self._publish)
         req_id = str(transfer_request.get_id())
         if transfer_request.container_reservation_token is not None:
-            pub.sendMessage(StorageTopic.CONTAINER_UNRESERVED.value, payload={
+            self._publish(StorageTopic.CONTAINER_UNRESERVED.value, payload={
                 'container_id': str(transfer_request.container.id),
                 'transfer_request_id': req_id,
             })
         if transfer_request.destination_reservation_token is not None:
-            pub.sendMessage(StorageTopic.LOCATION_UNRESERVED.value, payload={
+            self._publish(StorageTopic.LOCATION_UNRESERVED.value, payload={
                 'location_id': str(transfer_request.dest_loc.Id),
                 'transfer_request_id': req_id,
             })
@@ -439,8 +480,9 @@ class Storage:
         with self._lock:
             for criteria in transfer_request_criteria:
                 # One transaction per criteria: its moves, including the unblocking moves made by
-                # recursive calls (which join it), commit together or not at all.
-                with self._data_store.transaction():
+                # recursive calls (which join it), commit together or not at all. Its events go out
+                # only after the commit (the transaction is the inner block, so it exits first).
+                with self._events_held_until_done(), self._data_store.transaction():
                     self._handle_transfer_request_criteria(criteria, dest_loc_evaluator, _resolved_evaluator,
                                                            container_evaluator, _unblocking_ids)
 
@@ -461,7 +503,7 @@ class Storage:
         # Reserve before unblocking — dest_loc is recorded in TransferRequestsData,
         # so _unblock's reserved=False dest filter will naturally exclude it.
         try:
-            request = request.acquire_reservations(self._reservation_provider)
+            request = request.acquire_reservations(self._reservation_provider, publish=self._publish)
         except ReservationFailedError as e:
             if isinstance(e.__cause__, RateLimitedError):
                 logger.error(
@@ -487,7 +529,7 @@ class Storage:
             return
         self._data_store.TransferRequestsData.add([request])
         self._data_store.ContainersData.add_or_update(containers=[request.container])
-        pub.sendMessage(StorageTopic.TRANSFER_REQUEST_ADDED.value, payload={
+        self._publish(StorageTopic.TRANSFER_REQUEST_ADDED.value, payload={
             'transfer_request_id': str(request.get_id()),
             'container_id':        str(request.container.id),
             'source_loc_id':       str(request.source_loc.Id) if request.source_loc else None,
@@ -508,13 +550,13 @@ class Storage:
         if request.Ready:
             self._handle_transfer_request(request)
             self._data_store.TransferRequestsData.remove(requests=[request])
-            pub.sendMessage(StorageTopic.TRANSFER_REQUEST_COMPLETED.value, payload={
+            self._publish(StorageTopic.TRANSFER_REQUEST_COMPLETED.value, payload={
                 'transfer_request_id': str(request.get_id()),
             })
             dest_deletes = request.dest_loc is not None and request.dest_loc.Meta.delete_on_receive
             if request.criteria.delete_container_on_transfer or dest_deletes:
                 self._data_store.ContainersData.remove(containers=[request.container])
-                pub.sendMessage(StorageTopic.CONTAINER_REMOVED.value,
+                self._publish(StorageTopic.CONTAINER_REMOVED.value,
                                 payload={'id': str(request.container.id)})
         else:
             logger.error(f"Transfer request not ready: \n{pprint.pformat(request)}")
@@ -540,7 +582,7 @@ class Storage:
             self._location_map_tree._levels_order.clear()
             # Notify subscribers of each removed container
             for c in all_containers:
-                pub.sendMessage(StorageTopic.CONTAINER_REMOVED.value,
+                self._publish(StorageTopic.CONTAINER_REMOVED.value,
                                 payload={'id': str(c.id)})
         logger.info("clear_all: removed %d locations and %d containers",
                     loc_count, len(all_containers))
@@ -560,7 +602,7 @@ class Storage:
             self._data_store.ContainersData.clear()
             # Notify subscribers
             for c in all_containers:
-                pub.sendMessage(StorageTopic.CONTAINER_REMOVED.value,
+                self._publish(StorageTopic.CONTAINER_REMOVED.value,
                                 payload={'id': str(c.id)})
         logger.info("clear_containers: removed %d containers", len(all_containers))
         return len(all_containers)

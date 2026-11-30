@@ -19,6 +19,7 @@ class StorageEvent:
 @dataclass
 class _SubscriberState:
     id: str
+    layout_id: Optional[str] = None
     buffer: deque = field(default_factory=deque)
     last_seen: float = field(default_factory=time.time)
     evicted: bool = False
@@ -35,6 +36,9 @@ class StorageEventBus:
       GET  /events/{id} → connect_sse()     → asyncio.Queue (live push)
       disconnect        → disconnect_sse()  → buffer accumulates
       POST /unsubscribe → unsubscribe()     → cleanup
+
+    A subscriber created with a layout_id receives only that layout's events, plus events
+    that carry no layout_id (e.g. simulator status); without one it receives everything.
 
     Buffer overflow (cap reached while disconnected) evicts the subscriber.
     Disconnected subscribers with no activity are cleaned up after ttl_seconds.
@@ -61,10 +65,10 @@ class StorageEventBus:
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
 
-    def subscribe(self) -> str:
+    def subscribe(self, layout_id: Optional[str] = None) -> str:
         sub_id = str(uuid.uuid4())
         with self._lock:
-            self._subscribers[sub_id] = _SubscriberState(id=sub_id)
+            self._subscribers[sub_id] = _SubscriberState(id=sub_id, layout_id=layout_id)
         return sub_id
 
     def unsubscribe(self, sub_id: str):
@@ -113,11 +117,14 @@ class StorageEventBus:
     # ── internal emit ─────────────────────────────────────────────────────────
 
     def _emit(self, event: StorageEvent):
+        event_layout = event.payload.get('layout_id')
         with self._lock:
             evict: List[str] = []
             for sid, state in self._subscribers.items():
                 if state.evicted:
                     evict.append(sid)
+                    continue
+                if state.layout_id is not None and event_layout is not None and event_layout != state.layout_id:
                     continue
                 if state._queue is not None and state._loop is not None:
                     state._loop.call_soon_threadsafe(state._queue.put_nowait, event)
