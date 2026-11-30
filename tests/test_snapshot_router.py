@@ -19,7 +19,9 @@ def _make_endpoint(reservation_side_effect=None):
         storage.get_reserved_container_ids.return_value = []
         storage.get_reserved_location_ids.return_value = []
     router = snapshot_router_factory(storage)
-    return next(r.endpoint for r in router.routes if isinstance(r, APIRoute))
+    endpoint = next(r.endpoint for r in router.routes if isinstance(r, APIRoute))
+    # Called directly, outside FastAPI, so the storage dependency is passed in by hand.
+    return lambda: endpoint(storage=storage)
 
 
 class TestSnapshotRouter503(unittest.TestCase):

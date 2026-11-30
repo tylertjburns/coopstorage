@@ -1,6 +1,6 @@
 # Spec 001 — Live and simulated layouts
 
-> **Status:** PENDING — phases 1 (migrations), 2 (container persistence, atomic transfers) and 3 (per-layout events) done
+> **Status:** PENDING — phases 1 (migrations), 2 (container persistence, atomic transfers), 3 (per-layout events) and 4 (layout-scoped routes) done
 > **Criticality:** P1 for the hosted service. Today a redeploy wipes every container, and the simulator writes into the same storage that real callers would use.
 > **Effort:** L (phases 1–6, each its own PR)
 > **Prerequisites:** none. Rollout Phase 4 (tenant scoping) builds on this spec's layout-scoped routes and migration tooling.
@@ -78,7 +78,7 @@ The v1 routers become layout-scoped under `/v2/layouts/{layout_id}/…`, and eac
    - **2a:** `SqlContainerDataStore`, migration 0003, and `LayoutManager` connecting it for live layouts.
    - **2b:** each transfer's writes in a single transaction.
 3. **Per-layout events:** `Storage.layout_id` and the ID in every payload; the `EventSink` interface with commit-time publishing; `InProcessEventSink` with per-layout filtering in the bus and heatmap tracker. The CoopPlatform sink is a follow-on, not part of this phase.
-4. **Layout-scoped routes:** port the v1 routers under `/v2/layouts/{id}/…`.
+4. **Layout-scoped routes:** port the v1 routers under `/v2/layouts/{id}/…`. The v1 router factories take either a fixed `Storage` or a FastAPI dependency (`routers/dependencies.py`), so v1 and v2 share one implementation of each route. v2's dependency resolves the layout through `LayoutManager` and returns 404 for an unknown or malformed id. Paths keep v1's names (`/transferRequests`). The `409 layout_is_live` guard on generate and simulate arrives with those routes in phase 5.
 5. **Simulations:** the copy endpoint, an in-memory registry in `LayoutManager`, the mode guard, and simulate and generate routes that work only on a copy.
 6. **UI:** the layout picker offers **Open live** and **Simulate**, and the visualizer runs on whichever layout is selected.
 

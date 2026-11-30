@@ -1,1 +1,2 @@
 from coopstorage.storage.api.routers.v2.layout_router import layout_router_factory
+from coopstorage.storage.api.routers.v2.layout_scoped_router import layout_scoped_router_factory
