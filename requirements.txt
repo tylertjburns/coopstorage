@@ -1,5 +1,5 @@
 coopmongo
-cooptools>=1.57
+cooptools>=1.89
 fastapi
 pydantic
 PyPubSub
