@@ -7,7 +7,7 @@ with open(HERE / 'README.md') as f:
     README = f.read()
 
 CORE_REQUIRES = [
-    'cooptools>=1.57',
+    'cooptools>=1.89',
     'PyPubSub',
     'requests',
 ]

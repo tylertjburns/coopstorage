@@ -56,6 +56,16 @@ class TestServer(unittest.TestCase):
         self.assertEqual(res.headers['location'], HOME_PATH)
         self.assertEqual(self.client.get(HOME_PATH).status_code, 200)
 
+    def test_the_page_loads_the_shared_tooltip_files_from_cooptools(self):
+        self._sign_in('owner@example.com')
+        page = self.client.get(HOME_PATH).text
+        for name in ('tooltip-system.js', 'tooltip-system.css'):
+            with self.subTest(name):
+                self.assertIn(f'/ui/{name}', page)
+                res = self.client.get(f'/ui/{name}')
+                self.assertEqual(res.status_code, 200)
+                self.assertIn('TooltipRegistry' if name.endswith('.js') else '--ts-bg', res.text)
+
     def test_other_email_is_refused(self):
         self.assertEqual(self._sign_in('someone@example.com').status_code, 403)
         self.assertEqual(self.client.get('/v1/simulate/status').status_code, 401)

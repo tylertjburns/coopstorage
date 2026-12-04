@@ -7,6 +7,7 @@ from typing import List, Optional
 from fastapi import FastAPI
 from fastapi.routing import APIRouter
 from fastapi.staticfiles import StaticFiles
+from cooptools.ui.web import STATIC_DIR as UI_DIR
 
 from coopstorage.storage.loc_load.storage import Storage
 from coopstorage.storage.loc_load.data.storageDataStore import StorageDataStore
@@ -79,6 +80,7 @@ def storage_api_factory(
 
     static_dir = os.path.join(os.path.dirname(__file__), "static")
     app.mount("/static", StaticFiles(directory=static_dir), name="static")
+    app.mount("/ui", StaticFiles(directory=UI_DIR), name="ui")  # shared page UI from cooptools: tooltips
 
     @app.get("/")
     def health_check():
