@@ -33,9 +33,10 @@ def v1_router(storage: Storage, event_bus: StorageEventBus) -> APIRouter:
     return router
 
 
-def v2_router(layout_manager) -> APIRouter:
+def v2_router(layout_manager, event_bus: StorageEventBus) -> APIRouter:
     router = APIRouter(prefix="/v2")
     router.include_router(v2.layout_router_factory(layout_manager), tags=["layouts"])
+    router.include_router(v2.layout_scoped_router_factory(layout_manager, event_bus))
     return router
 
 
@@ -76,7 +77,7 @@ def storage_api_factory(
         app.include_router(router)
 
     if layout_manager is not None:
-        app.include_router(v2_router(layout_manager))
+        app.include_router(v2_router(layout_manager, event_bus))
 
     static_dir = os.path.join(os.path.dirname(__file__), "static")
     app.mount("/static", StaticFiles(directory=static_dir), name="static")

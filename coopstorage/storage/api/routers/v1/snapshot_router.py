@@ -1,12 +1,13 @@
 import logging
 from typing import Dict, List, Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 
 from coopstorage.storage.loc_load.location import Location
 from coopstorage.storage.loc_load.reservation_provider import ReservationCheckFailedError
 from coopstorage.storage.loc_load.storage import Storage
+from coopstorage.storage.api.routers.dependencies import ValueOrDependency, as_dependency
 
 logger = logging.getLogger(__name__)
 
@@ -61,11 +62,12 @@ def _serialize_location(loc: Location, all_containers: dict) -> dict:
     }
 
 
-def snapshot_router_factory(storage: Storage) -> APIRouter:
+def snapshot_router_factory(storage: ValueOrDependency[Storage]) -> APIRouter:
+    get_storage = as_dependency(storage)
     router = APIRouter()
 
     @router.get("/snapshot")
-    def get_snapshot(offset: int = 0, limit: int = 1000) -> dict:
+    def get_snapshot(offset: int = 0, limit: int = 1000, storage: Storage = Depends(get_storage)) -> dict:
         locs = storage.get_locs()
         containers = storage.get_containers()
         tree = storage.LocationMapTree

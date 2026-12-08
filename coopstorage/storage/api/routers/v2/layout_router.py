@@ -42,7 +42,10 @@ class PatchLocationRequest(BaseModel):
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 def _require_layout(manager: LayoutManager, layout_id: str) -> LayoutRecord:
-    record = manager.get_layout(layout_id)
+    try:
+        record = manager.get_layout(layout_id)
+    except ValueError:  # not a UUID
+        record = None
     if record is None:
         raise HTTPException(status_code=404, detail=f"Layout '{layout_id}' not found")
     return record
