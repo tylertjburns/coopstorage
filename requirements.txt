@@ -1,5 +1,5 @@
 coopmongo
-cooptools>=1.89
+cooptools[signin]>=1.90
 fastapi
 pydantic
 PyPubSub
@@ -9,5 +9,3 @@ sqlalchemy>=2.1
 alembic
 psycopg[binary]
 httpx
-authlib
-itsdangerous
