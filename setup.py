@@ -15,7 +15,7 @@ CORE_REQUIRES = [
 EXTRAS_REQUIRE = {
     'api': ['fastapi', 'uvicorn', 'httpx', 'pydantic'],
     'persistence': ['sqlalchemy>=2.1', 'alembic', 'psycopg[binary]', 'coopmongo', 'pydantic'],
-    'server': ['authlib', 'itsdangerous'],
+    'server': ['cooptools[signin]>=1.90'],
 }
 EXTRAS_REQUIRE['all'] = sorted({dep for group in EXTRAS_REQUIRE.values() for dep in group})
 
